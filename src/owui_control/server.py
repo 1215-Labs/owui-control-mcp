@@ -10,9 +10,11 @@ All tools talk to OpenWebUI via OWUI_BASE_URL + OWUI_ADMIN_API_KEY.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -55,6 +57,84 @@ def _summarize(fn: dict[str, Any]) -> dict[str, Any]:
         "updated_at": fn.get("updated_at"),
         "created_at": fn.get("created_at"),
     }
+
+
+FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("os-system", re.compile(r"\bos\.system\s*\(")),
+    ("subprocess-shell", re.compile(r"subprocess\.[A-Za-z_]+\([^)]*shell\s*=\s*True")),
+    ("eval-call", re.compile(r"\beval\s*\(")),
+    ("exec-call", re.compile(r"\bexec\s*\(")),
+    ("dunder-import", re.compile(r"\b__import__\s*\(")),
+    ("rm-rf-root", re.compile(r"rm\s+-rf\s+/(?!\w)")),
+]
+
+
+def _validate_content(content: str, expected_class: Optional[str] = None) -> dict[str, Any]:
+    """Static check for OpenWebUI pipeline source.
+
+    1. AST parses cleanly.
+    2. Defines at least one of: Pipe, Filter, Action, Pipeline.
+    3. (optional) defines `expected_class` exactly.
+    4. Does not contain any FORBIDDEN_PATTERNS.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    classes: list[str] = []
+
+    try:
+        tree = ast.parse(content)
+    except SyntaxError as e:
+        return {
+            "ok": False,
+            "errors": [f"SyntaxError: {e.msg} at line {e.lineno} col {e.offset}"],
+            "warnings": [],
+            "classes": [],
+        }
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            classes.append(node.name)
+
+    allowed = {"Pipe", "Filter", "Action", "Pipeline"}
+    if not (allowed & set(classes)):
+        errors.append(
+            f"missing required class - expected one of {sorted(allowed)}, found {classes or '[]'}"
+        )
+
+    if expected_class and expected_class not in classes:
+        errors.append(f"expected class {expected_class!r} not defined; found {classes}")
+
+    for name, pat in FORBIDDEN_PATTERNS:
+        if pat.search(content):
+            errors.append(f"forbidden pattern: {name}")
+
+    if "Filter" in classes:
+        if "def inlet" not in content:
+            warnings.append("Filter class should define inlet()")
+        if "def outlet" not in content:
+            warnings.append("Filter class should define outlet()")
+    if "Pipe" in classes and "def pipe" not in content:
+        warnings.append("Pipe class should define pipe()")
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "classes": sorted(set(classes)),
+    }
+
+
+@mcp.tool()
+async def validate_pipeline_content(
+    content: str, expected_class: Optional[str] = None
+) -> dict[str, Any]:
+    """Validate a pipeline's Python source WITHOUT installing it. Returns ok/errors/warnings/classes.
+
+    Use this before upsert_pipeline as a static gate. Checks for syntax errors, required class
+    presence (Pipe/Filter/Action/Pipeline), and forbidden patterns (eval, exec, os.system,
+    subprocess shell=True, etc.).
+    """
+    return _validate_content(content, expected_class)
 
 
 @mcp.tool()
